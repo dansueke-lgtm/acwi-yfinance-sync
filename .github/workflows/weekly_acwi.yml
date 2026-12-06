@@ -2,13 +2,13 @@ name: Weekly ACWI YFinance Pull
 
 on:
   schedule:
-    - cron: '0 22 * * 6'   # Saturdays 22:00 UTC (00:00 Sun Israel winter time)
-  workflow_dispatch:       # Allows manual 1-click test runs anytime
+    - cron: '0 22 * * 6'
+  workflow_dispatch:
 
 jobs:
   pull-and-upload:
     runs-on: ubuntu-latest
-steps:
+    steps:
       - uses: actions/checkout@v6
 
       - uses: actions/setup-python@v6
