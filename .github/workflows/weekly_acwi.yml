@@ -1,0 +1,27 @@
+name: Weekly ACWI YFinance Pull
+
+on:
+  schedule:
+    - cron: '0 22 * * 6'   # Saturdays 22:00 UTC (00:00 Sun Israel winter time)
+  workflow_dispatch:       # Allows manual 1-click test runs anytime
+
+jobs:
+  pull-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy google-api-python-client google-auth
+
+      - name: Run ACWI extraction
+        run: python pull_acwi_yfinance.py > acwi_last_run.log 2>&1
+
+      - name: Upload CSV and log to Google Drive
+        env:
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+        run: python upload_to_drive.py
