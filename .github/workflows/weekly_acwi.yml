@@ -16,16 +16,30 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy duckdb uv google-api-python-client google-auth
+        run: pip install yfinance pandas numpy duckdb google-api-python-client google-auth
 
       - name: Run ACWI extraction
         run: python pull_acwi_yfinance.py > acwi_last_run.log 2>&1
 
       - name: Pull Crible fundamental dataset (Piotroski & Magic Formula)
+        continue-on-error: true
         run: |
-          uv tool install --from git+https://github.com/maxgfr/crible crible
-          crible bootstrap
-          python -c "import duckdb; duckdb.connect().execute(\"COPY (SELECT * FROM read_parquet('data/**/*.parquet') WHERE piotroski_f >= 7 AND magic_formula_rank >= 75 ORDER BY composite_rank DESC NULLS LAST LIMIT 250) TO 'crible_fundamental_export.csv' (HEADER, DELIMITER ',')\")"
+          python - << 'EOF'
+          import json, urllib.request, duckdb
+          rel = json.loads(urllib.request.urlopen("https://api.github.com/repos/maxgfr/crible/releases/tags/data-latest").read())
+          pq = [a["browser_download_url"] for a in rel.get("assets", []) if a["name"].endswith(".parquet")]
+          assert pq, f"No parquet asset found in {[a['name'] for a in rel.get('assets', [])]}"
+          urllib.request.urlretrieve(pq[0], "crible_snapshot.parquet")
+          duckdb.connect().execute("""
+            COPY (
+              SELECT * FROM read_parquet('crible_snapshot.parquet')
+              WHERE piotroski_f >= 7 AND magic_formula_rank >= 75
+              ORDER BY composite_rank DESC NULLS LAST
+              LIMIT 250
+            ) TO 'crible_fundamental_export.csv' (HEADER, DELIMITER ',')
+          """)
+          print("Exported crible_fundamental_export.csv")
+          EOF
 
       - name: Upload CSV and log to Google Drive
         env:
