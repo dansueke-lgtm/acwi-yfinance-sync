@@ -30,14 +30,11 @@ jobs:
         continue-on-error: true
         run: |
           python - << 'EOF'
-          import json
-          import urllib.request
+          import requests
           import duckdb
 
           rel_url = "https://api.github.com/repos/maxgfr/crible/releases/tags/data-latest"
-          req = urllib.request.Request(rel_url, headers={"User-Agent": "acwi-yfinance-sync"})
-          with urllib.request.urlopen(req) as resp:
-              release = json.loads([invalid URL]().decode())
+          release = requests.get(rel_url, headers={"User-Agent": "acwi-yfinance-sync"}, timeout=30).json()
 
           parquet_assets = [a for a in release.get("assets", []) if a["name"].endswith(".parquet")]
           print("Available parquet assets:", [a["name"] for a in parquet_assets])
@@ -47,7 +44,11 @@ jobs:
           for asset in parquet_assets:
               fname = asset["name"]
               print(f"Checking {fname}...")
-              urllib.request.urlretrieve(asset["browser_download_url"], fname)
+              with requests.get(asset["browser_download_url"], stream=True, timeout=120) as r:
+                  r.raise_for_status()
+                  with open(fname, "wb") as f:
+                      for chunk in r.iter_content(chunk_size=1024 * 1024):
+                          f.write(chunk)
               schema = duckdb.sql(f"DESCRIBE SELECT * FROM read_parquet('{fname}')").fetchall()
               asset_cols = {row[0] for row in schema}
               if "piotroski_f" in asset_cols and "magic_formula_rank" in asset_cols:
