@@ -8,37 +8,75 @@ on:
 jobs:
   pull-and-upload:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v6
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy duckdb google-api-python-client google-auth
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas requests google-api-python-client google-auth duckdb
 
       - name: Run ACWI extraction
-        run: python pull_acwi_yfinance.py > acwi_last_run.log 2>&1
+        run: python pull_acwi_yfinance.py
 
       - name: Pull Crible fundamental dataset (Piotroski & Magic Formula)
         continue-on-error: true
         run: |
           python - << 'EOF'
-          import json, urllib.request, duckdb
-          rel = json.loads(urllib.request.urlopen("https://api.github.com/repos/maxgfr/crible/releases/tags/data-latest").read())
-          pq = [a["browser_download_url"] for a in rel.get("assets", []) if a["name"].endswith(".parquet")]
-          assert pq, f"No parquet asset found in {[a['name'] for a in rel.get('assets', [])]}"
-          urllib.request.urlretrieve(pq[0], "crible_snapshot.parquet")
-          duckdb.connect().execute("""
-            COPY (
-              SELECT * FROM read_parquet('crible_snapshot.parquet')
-              WHERE piotroski_f >= 7 AND magic_formula_rank >= 75
-              ORDER BY composite_rank DESC NULLS LAST
-              LIMIT 250
-            ) TO 'crible_fundamental_export.csv' (HEADER, DELIMITER ',')
-          """)
-          print("Exported crible_fundamental_export.csv")
+          import json
+          import urllib.request
+          import duckdb
+
+          rel_url = "https://api.github.com/repos/maxgfr/crible/releases/tags/data-latest"
+          req = urllib.request.Request(rel_url, headers={"User-Agent": "acwi-yfinance-sync"})
+          with urllib.request.urlopen(req) as resp:
+              release = json.loads([invalid URL]().decode())
+
+          parquet_assets = [a for a in release.get("assets", []) if a["name"].endswith(".parquet")]
+          print("Available parquet assets:", [a["name"] for a in parquet_assets])
+
+          target_file = None
+          cols = set()
+          for asset in parquet_assets:
+              fname = asset["name"]
+              print(f"Checking {fname}...")
+              urllib.request.urlretrieve(asset["browser_download_url"], fname)
+              schema = duckdb.sql(f"DESCRIBE SELECT * FROM read_parquet('{fname}')").fetchall()
+              asset_cols = {row[0] for row in schema}
+              if "piotroski_f" in asset_cols and "magic_formula_rank" in asset_cols:
+                  target_file = fname
+                  cols = asset_cols
+                  break
+
+          if not target_file:
+              raise RuntimeError("No parquet asset in data-latest contains piotroski_f and magic_formula_rank")
+
+          wanted = [
+              "symbol", "name", "country", "sector", "piotroski_f",
+              "magic_formula_rank", "composite_rank", "altman_z", "beneish_m",
+              "return_on_equity", "earnings_yield", "price_to_book_ratio", "return_6m"
+          ]
+          select_cols = ", ".join(c for c in wanted if c in cols)
+          print(f"Using {target_file} with columns: {select_cols}")
+
+          query = f"""
+              COPY (
+                  SELECT {select_cols}
+                  FROM read_parquet('{target_file}')
+                  WHERE piotroski_f >= 7 AND magic_formula_rank >= 75
+                  ORDER BY piotroski_f DESC, magic_formula_rank DESC
+              ) TO 'crible_fundamental_export.csv' (HEADER, DELIMITER ',')
+          """
+          duckdb.sql(query)
+          row_count = duckdb.sql("SELECT COUNT(*) FROM read_csv_auto('crible_fundamental_export.csv')").fetchone()[0]
+          print(f"Exported {row_count} rows to crible_fundamental_export.csv")
           EOF
 
       - name: Upload CSV and log to Google Drive
