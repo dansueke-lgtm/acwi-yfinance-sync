@@ -24,6 +24,8 @@ jobs:
           pip install yfinance pandas requests google-api-python-client google-auth duckdb
 
       - name: Run ACWI extraction
+        env:
+          FINANCIAL_DATASETS_API_KEY: ${{ secrets.FINANCIAL_DATASETS_API_KEY }}
         run: python pull_acwi_yfinance.py
 
       - name: Pull Crible fundamental dataset (Piotroski & Magic Formula)
