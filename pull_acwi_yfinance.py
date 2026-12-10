@@ -1,10 +1,6 @@
 """
 Pulls full MSCI ACWI ETF holdings + 16-metric Buffett/Technical/Revision data via yfinance,
 with financialdatasets.ai fallback for missing fundamentals and net share issuance.
-Run locally where outbound internet & yfinance are enabled:
-    pip install yfinance pandas requests
-    python pull_acwi_yfinance.py   (or: py pull_acwi_yfinance.py)
-Then upload the generated `acwi_yfinance_export.csv` back to Gemini.
 """
 
 import io
@@ -14,15 +10,9 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-ISHARES_ACWI_CSV_URL = (
-    "https://www.ishares.com/us/products/239600/ishares-msci-acwi-etf/"
-    "1467271812596.ajax?fileType=csv&fileName=ACWI_holdings&dataType=fund"
-)
+ISHARES_ACWI_CSV_URL = "https://www.ishares.com/us/products/239600/ishares-msci-acwi-etf/1467271812596.ajax?fileType=csv&fileName=ACWI_holdings&dataType=fund"
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
     "Accept": "text/csv,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 LOCAL_HOLDINGS_CSV = "ACWI_holdings.csv"
@@ -115,7 +105,6 @@ def fetch_fd_fallback(yf_sym: str) -> dict:
             market = mkt
             break
 
-    # Skip exchange suffixes not mapped above to avoid wasted API calls
     if market is None and "." in yf_sym:
         return {}
 
@@ -139,7 +128,6 @@ def fetch_fd_fallback(yf_sym: str) -> dict:
 
     out = {}
 
-    # TTM Revenue, Operating Income & Net Income from last 4 quarters (or latest annual fallback)
     if len(inc_list) >= 4:
         revs = [q.get("revenue") for q in inc_list[:4]]
         ops = [q.get("operating_income") for q in inc_list[:4]]
@@ -165,21 +153,174 @@ def fetch_fd_fallback(yf_sym: str) -> dict:
             if ttm_ni is not None:
                 out["roe"] = float(ttm_ni) / float(equity)
             if total_debt is not None:
-                # Match yfinance debtToEquity convention (percentage, e.g. 45.2 for 0.452x)
                 out["debt_to_equity"] = (float(total_debt) / float(equity)) * 100.0
 
-    # 12-month YoY diluted share issuance (Q0 vs Q-4)
     if len(inc_list) >= 5:
         sh_now = inc_list[0].get("weighted_average_shares_diluted")
         sh_1y = inc_list[4].get("weighted_average_shares_diluted")
         if sh_now and sh_1y and sh_1y > 0:
             out["net_issuance_12m"] = (float(sh_now) / float(sh_1y)) - 1.0
 
-    # Trailing P/E via snapshot market cap if TTM net income is positive
     if ttm_ni and ttm_ni > 0:
         try:
             snap_params = {"ticker": clean_ticker}
             if market:
                 snap_params["market"] = market
-            s_resp = requests.get(
-                f"{FD_BASE_URL}/prices/snapshot", headers=headers, params=snap_params, timeout
+            s_resp = requests.get(f"{FD_BASE_URL}/prices/snapshot", headers=headers, params=snap_params, timeout=10)
+            if s_resp.status_code == 200:
+                mcap = (s_resp.json().get("snapshot") or {}).get("market_cap")
+                if mcap and mcap > 0:
+                    out["trailing_pe"] = float(mcap) / float(ttm_ni)
+        except Exception:
+            pass
+
+    return out
+
+
+def extract_ticker_row(row):
+    yf_sym = to_yf_symbol(row["Ticker"], row["Exchange"])
+    t = yf.Ticker(yf_sym)
+    try:
+        info = t.info or {}
+    except Exception:
+        info = {}
+
+    hist = t.history(period="2y", interval="1d", auto_adjust=True)
+    if hist is None or hist.empty or len(hist) < 200:
+        return None
+
+    close = hist["Close"].dropna()
+    vol = hist["Volume"].dropna()
+    p_now = float(close.iloc[-1])
+    sma_200 = float(close.iloc[-200:].mean())
+    below_5d = bool((close.iloc[-5:] < 0.97 * sma_200).all())
+
+    p_1m = float(close.iloc[-22]) if len(close) >= 22 else float(close.iloc[0])
+    p_6m = float(close.iloc[-127]) if len(close) >= 127 else float(close.iloc[0])
+    p_12m = float(close.iloc[-253]) if len(close) >= 253 else float(close.iloc[0])
+
+    rets = close.pct_change().dropna()
+    rets_12m = rets.iloc[-252:]
+    rets_1m = rets.iloc[-21:]
+
+    rev_b_3m = rev_m_3m = rev_m_1m = disp = None
+    try:
+        et = t.eps_trend
+        er = t.eps_revisions
+        ee = t.earnings_estimate
+        if et is not None and not et.empty and "0y" in et.index and "+1y" in et.index:
+            fy1_now = float(et.loc["0y", "current"])
+            fy1_30 = float(et.loc["0y", "30daysAgo"])
+            fy1_90 = float(et.loc["0y", "90daysAgo"])
+            fy2_now = float(et.loc["+1y", "current"])
+            fy2_30 = float(et.loc["+1y", "30daysAgo"])
+            fy2_90 = float(et.loc["+1y", "90daysAgo"])
+            f12_now = 0.5 * (fy1_now + fy2_now)
+            f12_30 = 0.5 * (fy1_30 + fy2_30)
+            f12_90 = 0.5 * (fy1_90 + fy2_90)
+            if abs(f12_90) > 0:
+                rev_m_3m = (f12_now - f12_90) / abs(f12_90)
+            if abs(f12_30) > 0:
+                rev_m_1m = (f12_now - f12_30) / abs(f12_30)
+        if er is not None and not er.empty and "0y" in er.index:
+            up = float(er.loc["0y", "upLast30days"])
+            dn = float(er.loc["0y", "downLast30days"])
+            if (up + dn) > 0:
+                rev_b_3m = (up - dn) / (up + dn)
+        if ee is not None and not ee.empty and "0y" in ee.index:
+            avg_e = float(ee.loc["0y", "avg"])
+            hi_e = float(ee.loc["0y", "high"])
+            lo_e = float(ee.loc["0y", "low"])
+            if abs(avg_e) > 0:
+                disp = ((hi_e - lo_e) / 4.0) / abs(avg_e)
+    except Exception:
+        pass
+
+    net_iss = None
+    try:
+        qis = t.quarterly_income_stmt
+        if qis is not None and "Diluted Average Shares" in qis.index:
+            sh = qis.loc["Diluted Average Shares"].dropna()
+            if len(sh) >= 5 and sh.iloc[4] > 0:
+                net_iss = float((sh.iloc[0] / sh.iloc[4]) - 1.0)
+    except Exception:
+        pass
+
+    roe = info.get("returnOnEquity")
+    op_margin = info.get("operatingMargins")
+    debt_to_equity = info.get("debtToEquity")
+    trailing_pe = info.get("trailingPE")
+    forward_pe = info.get("forwardPE")
+
+    if any(v is None for v in (roe, op_margin, debt_to_equity, trailing_pe, net_iss)):
+        fd = fetch_fd_fallback(yf_sym)
+        if fd:
+            if roe is None:
+                roe = fd.get("roe")
+            if op_margin is None:
+                op_margin = fd.get("op_margin")
+            if debt_to_equity is None:
+                debt_to_equity = fd.get("debt_to_equity")
+            if trailing_pe is None:
+                trailing_pe = fd.get("trailing_pe")
+            if net_iss is None:
+                net_iss = fd.get("net_issuance_12m")
+
+    info_disc = (1.0 if p_1m >= p_12m else -1.0) - ((rets_12m < 0).mean() - (rets_12m > 0).mean())
+
+    return {
+        "ticker": row["Ticker"],
+        "yf_symbol": yf_sym,
+        "name": row["Name"],
+        "gics_sector": row["Sector"],
+        "location": row["Location"],
+        "acwi_weight_pct": row["Weight (%)"],
+        "roe": roe,
+        "op_margin": op_margin,
+        "debt_to_equity": debt_to_equity,
+        "trailing_pe": trailing_pe,
+        "forward_pe": forward_pe,
+        "p_now": p_now,
+        "sma_200": sma_200,
+        "trend_state": "BELOW TREND" if below_5d else "AT/ABOVE TREND",
+        "mom_12_1": (p_1m / p_12m) - 1.0,
+        "interm_mom": (p_6m / p_12m) - 1.0,
+        "ret_6m": (p_now / p_6m) - 1.0,
+        "ret_1m": (p_now / p_1m) - 1.0,
+        "max_1d": float(rets_1m.max()),
+        "vol_12m": float(rets_12m.std() * (252 ** 0.5)),
+        "prox_52w": p_now / float(close.iloc[-252:].max()),
+        "info_disc": info_disc,
+        "abn_vol_20d": float(vol.iloc[-20:].mean() / vol.iloc[-252:].mean()) if len(vol) >= 252 else None,
+        "ret_20d": float((close.iloc[-1] / close.iloc[-21]) - 1.0) if len(close) >= 21 else None,
+        "rev_breadth_3m": rev_b_3m,
+        "rev_mag_3m": rev_m_3m,
+        "rev_mag_1m": rev_m_1m,
+        "dispersion": disp,
+        "net_issuance_12m": net_iss,
+    }
+
+
+if __name__ == "__main__":
+    print("Starting ACWI extraction...")
+    try:
+        holdings = load_acwi_tickers()
+    except Exception as e:
+        print(f"ERROR loading holdings: {e}")
+        sys.exit(1)
+
+    print(f"Loaded {len(holdings)} ACWI equity constituents.")
+    rows = []
+    for i, (_, r) in enumerate(holdings.iterrows(), 1):
+        try:
+            res = extract_ticker_row(r)
+            if res:
+                rows.append(res)
+        except Exception as exc:
+            print(f"Skip {r['Ticker']}: {exc}")
+        if i % 100 == 0:
+            print(f"Processed {i}/{len(holdings)}...")
+
+    out_df = pd.DataFrame(rows)
+    out_df.to_csv(OUTPUT_CSV, index=False)
+    print(f"Saved {len(out_df)} rows to {OUTPUT_CSV}")
